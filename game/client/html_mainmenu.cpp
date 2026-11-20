@@ -6,6 +6,8 @@
 #include "filesystem.h"
 #include "igamesystem.h"
 #include "ienginevgui.h"
+#include <vgui/IVGui.h>
+#include <vgui_controls/Panel.h>
 
 #include "tier0/memdbgon.h"
 
@@ -14,6 +16,11 @@ extern IVEngineClient* engine;
 CHTMLMainMenu* g_pHTMLMainMenu = nullptr;
 static float s_flOpenTime = 0.0f;   // когда меню создали
 static float s_flCloseTime = 0.0f;   // когда меню закрыли
+static bool  s_bStockUIRequested = false;   // открыли штатное окно (настройки и т.п.)
+static bool  s_bStockUISeen = false;   // GameUI реально показался
+static float s_flStockUITime = 0.0f;
+static bool s_bMenuOnClientLayer = false;
+static char s_szPendingCmd[256] = "";
 
 void CCustomHTML::OnKeyCodeTyped(vgui::KeyCode code)
 {
@@ -103,7 +110,6 @@ CHTMLMainMenu::CHTMLMainMenu(vgui::Panel* parent, const char* name)
     SetVisible(true);
     SetKeyBoardInputEnabled(true);
     SetMouseInputEnabled(true);
-    MoveToFront();
 
     s_flOpenTime = Plat_FloatTime();
 }
@@ -125,20 +131,42 @@ void CHTMLMainMenu::PerformLayout()
     m_pHTMLPanel->SetBounds(0, 0, w, h);
 }
 
-void CHTMLMainMenu::OpenMenu()
+void CHTMLMainMenu::OpenMenu(bool bMainMenu)
 {
     if (g_pHTMLMainMenu)
         return;
 
-    // В игре вешаем на клиентскую корневую панель, вне игры - на GameUI
-    vgui::VPANEL parent = enginevgui->GetPanel(engine->IsInGame() ? PANEL_CLIENTDLL : PANEL_GAMEUIDLL);
+    const bool bClientLayer = !bMainMenu && engine->IsInGame();
+    s_bMenuOnClientLayer = bClientLayer;
+    vgui::VPANEL parent = enginevgui->GetPanel(bClientLayer ? PANEL_CLIENTDLL : PANEL_GAMEUIDLL);
 
     CHTMLMainMenu* pMenu = new CHTMLMainMenu(NULL, "HTMLMainMenu");
     if (parent)
         pMenu->SetParent(parent);
 
     g_pHTMLMainMenu = pMenu;
-    Msg("[HTMLMenu] opened, inGame=%d, parent=%d\n", engine->IsInGame(), parent != 0);
+}
+
+void CHTMLMainMenu::RunAction(const char* cmd)
+{
+    if (!cmd || !cmd[0])
+        return;
+
+    // Штатные окна GameUI: сначала активируем GameUI, команду отправим из Update
+    if (engine->IsInGame() && Q_strnicmp(cmd, "gamemenucommand", 15) == 0)
+    {
+        Msg("[HTMLMenu] stock command queued: %s\n", cmd);
+
+        CloseMenu();
+        s_bStockUIRequested = true;
+        s_bStockUISeen = false;
+        s_flStockUITime = Plat_FloatTime();
+        Q_strncpy(s_szPendingCmd, cmd, sizeof(s_szPendingCmd));
+        engine->ClientCmd_Unrestricted("gameui_activate");
+        return;
+    }
+
+    engine->ClientCmd_Unrestricted(cmd);
 }
 
 void CHTMLMainMenu::CloseMenu()
@@ -186,17 +214,89 @@ void CHTMLMainMenu::OnCommand(const char* command)
 //-----------------------------------------------------------------------------
 // Жизненный цикл меню
 //-----------------------------------------------------------------------------
+class CHTMLMenuWatcher : public vgui::Panel
+{
+    DECLARE_CLASS_SIMPLE(CHTMLMenuWatcher, vgui::Panel);
+public:
+    CHTMLMenuWatcher() : BaseClass(NULL, "HTMLMenuWatcher"), m_flDisconnected(0.0f)
+    {
+        SetVisible(false);
+        vgui::ivgui()->AddTickSignal(GetVPanel(), 100);
+    }
+
+    void Stop() { vgui::ivgui()->RemoveTickSignal(GetVPanel()); }
+
+    virtual void OnTick() override
+    {
+        // Подключаемся/играем - ничего не делаем
+        if (engine->IsConnected())
+        {
+            m_flDisconnected = 0.0f;
+            return;
+        }
+
+        const float now = Plat_FloatTime();
+        if (m_flDisconnected == 0.0f)
+            m_flDisconnected = now;
+
+        // Меню нет, либо оно осталось на клиентской панели от игры
+        const bool bNeedMenu = !g_pHTMLMainMenu || s_bMenuOnClientLayer;
+
+        if (bNeedMenu && now - m_flDisconnected > 0.4f)
+        {
+            Msg("[HTMLMenu] disconnected, recreating menu on GameUI layer\n");
+            CHTMLMainMenu::CloseMenu();
+            CHTMLMainMenu::OpenMenu(true);
+        }
+    }
+
+private:
+    float m_flDisconnected;
+};
+
 class CHTMLMenuSystem : public CAutoGameSystemPerFrame
 {
 public:
     CHTMLMenuSystem() : CAutoGameSystemPerFrame("CHTMLMenuSystem"),
-        m_bArmed(false), m_bWaitingHide(false), m_nStockFrames(0), m_flNextPush(0) {
+        m_bArmed(false), m_bWaitingHide(false), m_nStockFrames(0), m_flNextPush(0), m_pWatcher(nullptr) {
     }
 
-    virtual void PostInit() override { CHTMLMainMenu::OpenMenu(); }
-    virtual void Shutdown() override { CHTMLMainMenu::CloseMenu(); }
-    virtual void LevelInitPreEntity() override { CHTMLMainMenu::CloseMenu(); m_bArmed = false; m_bWaitingHide = false; m_nStockFrames = 0; m_flNextPush = 0; }
-    virtual void LevelShutdownPostEntity() override { m_bArmed = false; m_bWaitingHide = false; m_nStockFrames = 0; m_flNextPush = 0; CHTMLMainMenu::OpenMenu(); }
+    virtual void PostInit() override
+    {
+        CHTMLMainMenu::OpenMenu(true);
+        m_pWatcher = new CHTMLMenuWatcher();
+    }
+
+    virtual void Shutdown() override
+    {
+        if (m_pWatcher)
+        {
+            m_pWatcher->Stop();
+            m_pWatcher->MarkForDeletion();
+            m_pWatcher = nullptr;
+        }
+        CHTMLMainMenu::CloseMenu();
+    }
+
+    virtual void LevelInitPreEntity() override
+    {
+        CHTMLMainMenu::CloseMenu();
+        m_bArmed = m_bWaitingHide = false;
+        m_nStockFrames = 0;
+        s_bStockUIRequested = s_bStockUISeen = false;
+        s_szPendingCmd[0] = '\0';
+    }
+
+    virtual void LevelShutdownPostEntity() override
+    {
+        m_bArmed = m_bWaitingHide = false;
+        m_nStockFrames = 0;
+        s_bStockUIRequested = s_bStockUISeen = false;
+        s_szPendingCmd[0] = '\0';
+
+        // Только закрываем. Новое меню создаст CHTMLMenuWatcher чуть позже
+        CHTMLMainMenu::CloseMenu();
+    }
 
     virtual void Update(float frametime) override
     {
@@ -217,6 +317,34 @@ public:
         {
             if (!bStockVisible)
                 m_bArmed = true;
+            return;
+        }
+
+        if (s_bStockUIRequested)
+        {
+            const float now = Plat_FloatTime();
+
+            if (bStockVisible)
+            {
+                if (!s_bStockUISeen)
+                {
+                    s_bStockUISeen = true;
+                    s_flStockUITime = now;
+                }
+                else if (s_szPendingCmd[0] && now - s_flStockUITime > 0.15f)
+                {
+                    Msg("[HTMLMenu] running stock command: %s\n", s_szPendingCmd);
+                    engine->ClientCmd_Unrestricted(s_szPendingCmd);
+                    s_szPendingCmd[0] = '\0';
+                }
+            }
+            else if (s_bStockUISeen || now - s_flStockUITime > 1.0f)
+            {
+                // GameUI закрыли (или он не открылся) - возвращаем HTML-меню
+                s_bStockUIRequested = s_bStockUISeen = false;
+                s_szPendingCmd[0] = '\0';
+                CHTMLMainMenu::OpenMenu();
+            }
             return;
         }
 
@@ -260,6 +388,7 @@ private:
     bool m_bWaitingHide;  // ждём, пока стандартное меню реально скроется
     int m_nStockFrames;
     float m_flNextPush;
+    CHTMLMenuWatcher* m_pWatcher;
 };
 static CHTMLMenuSystem s_HTMLMenuSystem;
 

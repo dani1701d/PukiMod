@@ -13,6 +13,7 @@
 #include <vgui_controls/Menu.h>
 #include <vgui_controls/MessageBox.h>
 #include <cdll_int.h>
+#include "html_mainmenu.h"
 
 #include "filesystem.h"
 #include "../vgui2/src/vgui_key_translation.h"
@@ -496,7 +497,93 @@ void HTML::RunJavascript( const char *pchScript )
 }
 
 
+/*
+# pip install numpy scipy matplotlib
+import numpy as np
+from scipy.ndimage import zoom, gaussian_filter
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D  # noqa
 
+SIZE = 256
+SEED = 42
+
+
+def fbm_2d(shape, octaves=6, base_freq=3, seed=0, persistence=0.5):
+	"""‘рактальный шум (сумма октав value-noise через zoom)."""
+	rng = np.random.default_rng(seed)
+	h, w = shape
+	result = np.zeros(shape)
+	amp, total, freq = 1.0, 0.0, base_freq
+	for _ in range(octaves):
+		grid = rng.random((freq, freq))
+		zoomed = zoom(grid, (h / freq, w / freq), order=3)
+		result += zoomed[:h, :w] * amp
+		total += amp
+		amp *= persistence
+		freq *= 2
+	return result / total
+
+
+def generate_broken_landscape(size=SIZE, seed=SEED):
+	# 1. Ѕазовый рельеф
+	base = fbm_2d((size, size), octaves=6, base_freq=3, seed=seed)
+	base = gaussian_filter(base, sigma=2)
+	base = (base - base.min()) / (base.max() - base.min())
+
+	# 2. ћаска Ђразрушени€ї Ч где ландшафт разломан
+	shatter = fbm_2d((size, size), octaves=4, base_freq=5, seed=seed + 999)
+	shatter = gaussian_filter(shatter, sigma=1)
+	shatter = (shatter - shatter.min()) / (shatter.max() - shatter.min())
+	shatter -= 0.5  # центрируем вокруг нул€
+
+	# 3. Ђ¬еныї Ч линии разломов (тонкие глубокие трещины)
+	veins = np.abs(fbm_2d((size, size), octaves=5, base_freq=8, seed=seed + 1234))
+	vein_mask = veins < 0.04
+
+	# 4. —обираем Ђсломанныйї рельеф
+	height = base * 0.55 + 0.25                       # плато
+	height[shatter > 0.15] = 0.65 + base[shatter > 0.15] * 0.35   # пар€щие плиты
+	height[shatter < -0.15] = base[shatter < -0.15] * 0.3 - 0.15  # пропасти
+	height[vein_mask] = -0.25                          # глубокие трещины
+
+	return height, shatter, vein_mask
+
+
+def plot_topview(height, veins):
+	fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+	axes[0].imshow(height, cmap="terrain", vmin=-0.3, vmax=1.0)
+	axes[0].set_title("Heightmap")
+	axes[1].imshow(height > 0.55, cmap="gray")
+	axes[1].set_title("ѕар€щие плиты")
+	axes[2].imshow(veins, cmap="inferno")
+	axes[2].set_title("–азломы")
+	for a in axes:
+		a.axis("off")
+	plt.tight_layout()
+	plt.show()
+
+
+def plot_3d(height, step=2):
+	h = height[::step, ::step]
+	n = h.shape[0]
+	X, Y = np.meshgrid(np.arange(n), np.arange(n))
+	fig = plt.figure(figsize=(14, 10))
+	ax = fig.add_subplot(111, projection="3d")
+	ax.plot_surface(X, Y, h, cmap="terrain", linewidth=0,
+					rstride=1, cstride=1, vmin=-0.3, vmax=1.0, antialiased=False)
+	ax.set_zlim(-0.35, 1.1)
+	ax.set_title(f"Broken Landscape 3D (seed={SEED})")
+	ax.view_init(elev=45, azim=-60)
+	plt.tight_layout()
+	plt.show()
+
+
+if __name__ == "__main__":
+	height, shatter, veins = generate_broken_landscape()
+	np.save("broken_heightmap.npy", height)  # можно потом скармливать куда угодно
+	plot_topview(height, veins)
+	plot_3d(height, step=3)
+*/
 
 //-----------------------------------------------------------------------------
 // Purpose: helper to convert UI mouse codes to CEF ones
@@ -1743,12 +1830,8 @@ void HTML::BrowserJSAlert(HTML_JSAlert_t* pCmd)
 		{
 			const char* cmd = pCmd->pchMessage + 7;
 
-			// ќЅя«ј“≈Ћ№Ќќ: разблокировать JS-поток страницы
 			DismissJSDialog(true);
-
-			if (engine && cmd[0] != '\0')
-				engine->ClientCmd_Unrestricted(cmd);
-
+			CHTMLMainMenu::RunAction(cmd);
 			return;
 		}
 	}

@@ -22,7 +22,8 @@ public:
     CHTMLMainMenu(vgui::Panel* parent, const char* name);
     virtual ~CHTMLMainMenu();
 
-    static void OpenMenu();
+    static void OpenMenu(bool bMainMenu = false);   // bMainMenu: принудительно на GameUI
+    static void RunAction(const char* cmd);
     static void CloseMenu();
     static void ToggleMenu();
 

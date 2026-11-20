@@ -1654,78 +1654,86 @@ void ForceDownloadServerAddons()
 }
 #endif
 
-// Рекурсивный запуск клиентских скриптов
-void IncludeClientFolder_R(const char* pszCurrentPath)
-{
-    char szSearchPath[MAX_PATH];
-    Q_snprintf(szSearchPath, sizeof(szSearchPath), "%s/*.lua", pszCurrentPath);
+// ==================== Lua addons loader ====================
+// Structure: lua/addons/<addon>/client/main.lua
+//            lua/addons/<addon>/server/main.lua
 
+// Runs one Lua file. Returns false if the file is missing or failed.
+static bool Lua_RunFile(lua_State* L, const char* pszPath)
+{
+    FileHandle_t hFile = filesystem->Open(pszPath, "rb", "GAME");
+    if (!hFile)
+        return false;
+
+    int nFileSize = filesystem->Size(hFile);
+    char* pBuffer = new char[nFileSize + 1];
+    int nBytesRead = filesystem->Read(pBuffer, nFileSize, hFile);
+    pBuffer[nBytesRead] = '\0';
+    filesystem->Close(hFile);
+
+    // "@path" as chunk name gives readable errors: lua/addons/x/client/main.lua:12: ...
+    char szChunkName[MAX_PATH + 1];
+    Q_snprintf(szChunkName, sizeof(szChunkName), "@%s", pszPath);
+
+    bool bOk = true;
+    if (luaL_loadbuffer(L, pBuffer, nBytesRead, szChunkName) != 0 ||
+        lua_pcall(L, 0, 0, 0) != 0)
+    {
+        Warning("[Lua Error] %s\n", lua_tostring(L, -1));
+        lua_pop(L, 1);
+        bOk = false;
+    }
+
+    delete[] pBuffer;
+    return bOk;
+}
+
+static int __cdecl Lua_CompareNames(const CUtlString* a, const CUtlString* b)
+{
+    return Q_stricmp(a->Get(), b->Get());
+}
+
+// pszSide = "client" or "server"
+void Lua_LoadAddons(const char* pszSide)
+{
+    lua_State* L = LuaManager()->GetLuaHandle();
+    if (!L)
+        return;
+
+    // 1. collect addon folder names (FindNext order is not guaranteed -> sort)
+    CUtlVector<CUtlString> addons;
     FileFindHandle_t findHandle;
-    const char* pFileName = filesystem->FindFirst(szSearchPath, &findHandle);
-
-    while (pFileName)
+    for (const char* pName = filesystem->FindFirstEx("lua/addons/*", "GAME", &findHandle);
+         pName; pName = filesystem->FindNext(findHandle))
     {
-        if (pFileName[0] != '.')
-        {
-            char szFullFilePath[MAX_PATH];
-            Q_snprintf(szFullFilePath, sizeof(szFullFilePath), "%s/%s", pszCurrentPath, pFileName);
-
-            // Выполняем файл в текущем Lua-контексте!
-            lua_State* L = LuaManager()->GetLuaHandle();
-            if (L)
-            {
-                FileHandle_t hFile = filesystem->Open(szFullFilePath, "rb", "GAME");
-                if (hFile)
-                {
-                    int nFileSize = filesystem->Size(hFile);
-                    char* pBuffer = new char[nFileSize + 1];
-                    int nBytesRead = filesystem->Read(pBuffer, nFileSize, hFile);
-                    pBuffer[nBytesRead] = '\0';
-                    filesystem->Close(hFile);
-
-                    Msg("[Lua] exec %s\n", szFullFilePath);
-                    if (luaL_dostring(L, pBuffer) != 0)
-                    {
-                        Warning("[Lua-Client Error] %s: %s\n", pFileName, lua_tostring(L, -1));
-                        lua_pop(L, 1);
-                    }
-                    delete[] pBuffer;
-                }
-            }
-        }
-        pFileName = filesystem->FindNext(findHandle);
+        if (pName[0] == '.' || !filesystem->FindIsDirectory(findHandle))
+            continue;
+        addons.AddToTail(pName);
     }
     filesystem->FindClose(findHandle);
 
-    // 2. Идем вглубь по подпапкам аддонов
-    char szSubFolderSearch[MAX_PATH];
-    Q_snprintf(szSubFolderSearch, sizeof(szSubFolderSearch), "%s/*", pszCurrentPath);
+    addons.Sort(Lua_CompareNames);
 
-    const char* pSubFolderName = filesystem->FindFirst(szSubFolderSearch, &findHandle);
-    while (pSubFolderName)
+    // 2. run <addon>/<side>/main.lua for each addon
+    FOR_EACH_VEC(addons, i)
     {
-        if (pSubFolderName[0] != '.' && filesystem->FindIsDirectory(findHandle))
-        {
-            char szNextFolderPath[MAX_PATH];
-            Q_snprintf(szNextFolderPath, sizeof(szNextFolderPath), "%s/%s", pszCurrentPath, pSubFolderName);
+        char szMainPath[MAX_PATH];
+        Q_snprintf(szMainPath, sizeof(szMainPath),
+                   "lua/addons/%s/%s/main.lua", addons[i].Get(), pszSide);
 
-            IncludeClientFolder_R(szNextFolderPath);
-        }
-        pSubFolderName = filesystem->FindNext(findHandle);
+        if (!filesystem->FileExists(szMainPath, "GAME"))
+            continue;
+
+        Msg("[Lua] addon '%s' (%s)\n", addons[i].Get(), pszSide);
+        Lua_RunFile(L, szMainPath);
     }
-    filesystem->FindClose(findHandle);
 }
 
-// Вызывать при полной готовности клиента на карте
-void LoadDownloadedClientAddons()
+// Call when the client is fully ready on the map
+void LoadDownloadedAddons()
 {
-    Msg("[Lua-Client] Loading downloaded addons...\n");
-    IncludeClientFolder_R("lua/addons/client");
-}
-void LoadDownloadedServerAddons()
-{
-    Msg("[Lua-Client] Loading downloaded addons...\n");
-    IncludeClientFolder_R("lua/addons/server");
+    Msg("[Lua-Client] Loading addons...\n");
+    Lua_LoadAddons("client");
 }
 
 // ======================= LuaSync =======================
@@ -1796,7 +1804,21 @@ CON_COMMAND(lua_sync, "Internal: send client Lua addons to the requesting player
 
     LuaSync_t* s = new LuaSync_t;
     s->userid = userid;
-    LuaSync_Collect_R("lua/addons/client", s->files);
+    // only <addon>/client/** is sent to clients; server/ and shared files stay private
+    {
+        FileFindHandle_t hAddon;
+        for (const char* a = filesystem->FindFirstEx("lua/addons/*", "GAME", &hAddon);
+             a; a = filesystem->FindNext(hAddon))
+        {
+            if (a[0] == '.' || !filesystem->FindIsDirectory(hAddon))
+                continue;
+
+            char clientDir[MAX_PATH];
+            Q_snprintf(clientDir, sizeof(clientDir), "lua/addons/%s/client", a);
+            LuaSync_Collect_R(clientDir, s->files);
+        }
+        filesystem->FindClose(hAddon);
+    }
     Msg("[LuaSync] sending %d file(s) to %s\n", s->files.Count(), pPlayer->GetPlayerName());
     g_LuaSyncs.AddToTail(s);
 }
@@ -1905,6 +1927,13 @@ static void LuaSync_ExecuteReceived()
     FOR_EACH_VEC(s_RecvFiles, i)
     {
         LuaRecvFile_t* f = s_RecvFiles[i];
+
+        // run only <addon>/client/main.lua; other files are not executed by themselves
+        const char* pszPath = f->path.Get();
+        int nLen = Q_strlen(pszPath);
+        if (nLen < 16 || Q_stricmp(pszPath + nLen - 16, "/client/main.lua") != 0)
+            continue;
+
         if (L)
         {
             char chunkName[300];
@@ -1937,8 +1966,9 @@ static void __MsgFunc_LuaFile(bf_read& msg)
         delete s_pCurFile;
         s_pCurFile = NULL;
 
-        // accept only scripts from lua/addons/client/
-        if (Q_strnicmp(path, "lua/addons/client/", 18) != 0 || Q_strstr(path, ".."))
+        // accept only scripts from lua/addons/<addon>/client/
+        if (Q_strnicmp(path, "lua/addons/", 11) != 0 || Q_strstr(path, "..") ||
+            !Q_stristr(path, "/client/"))
             return;
 
         s_pCurFile = new LuaRecvFile_t;
@@ -2005,7 +2035,7 @@ public:
         Msg("[Lua] LevelInitPostEntity (client)\n");
 
         // local files (listen-server host / developer machine)
-        IncludeClientFolder_R("lua/addons/client");
+        Lua_LoadAddons("client");
 
         // remote client: ask the server for its client scripts a bit later
         INetChannelInfo* nci = engine->GetNetChannelInfo();
@@ -2040,7 +2070,7 @@ private:
     virtual void LevelInitPostEntity() override
     {
         Msg("[Lua] LevelInitPostEntity (server)\n");
-        IncludeClientFolder_R("lua/addons/server");
+        Lua_LoadAddons("server");
     }
 
     virtual void FrameUpdatePostEntityThink() override
@@ -2340,41 +2370,7 @@ void CLuaManager::CallHook(const char* hookName)
 #ifndef CLIENT_DLL
 void CLuaManager::LoadAddons()
 {
-    FileFindHandle_t findHandle;
-    // Ищем все файлы с расширением .lua в папке lua/addons/
-    const char* pFileName = filesystem->FindFirstEx("lua/addons/server/*.lua", "GAME", &findHandle);
-
-    while (pFileName != NULL)
-    {
-        // Строим полный путь к найденному файлу
-        char fullPath[256];
-        Q_snprintf(fullPath, sizeof(fullPath), "lua/addons/server/%s", pFileName);
-
-        Msg("\n****** LUA ADDON LOADING ******\n");
-        Msg("Loading Lua Addon: %s\n", fullPath);
-
-        // Читаем и запускаем этот файл (код аналогичен вашему Init())
-        FileHandle_t hFile = filesystem->Open(fullPath, "r", "GAME");
-        if (hFile)
-        {
-            int nFileSize = filesystem->Size(hFile);
-            char* pBuffer = new char[nFileSize + 1];
-            int nBytesRead = filesystem->Read(pBuffer, nFileSize, hFile);
-            pBuffer[nBytesRead] = '\0';
-            filesystem->Close(hFile);
-
-            if (luaL_dostring(m_pLuaState, pBuffer) != 0)
-            {
-                Warning("Error in server addon %s: %s\n", pFileName, lua_tostring(m_pLuaState, -1));
-            }
-            delete[] pBuffer;
-        }
-
-        // Переходим к следующему файлу в папке
-        pFileName = filesystem->FindNext(findHandle);
-    }
-
-    filesystem->FindClose(findHandle);
+    Lua_LoadAddons("server");
 }
 #endif
 
@@ -2415,72 +2411,38 @@ void CLuaManager::LoadClientAddons()
         return;
     }
 
-    FileFindHandle_t findHandle;
-    const char* pFileName = filesystem->FindFirstEx("lua/addons/client/*.lua", "GAME", &findHandle);
-
-    while (pFileName != NULL)
-    {
-        char fullPath[256];
-        Q_snprintf(fullPath, sizeof(fullPath), "lua/addons/client/%s", pFileName);
-
-        Msg("\n****** LUA ADDON LOADING ******\n");
-        Msg("Loading Lua Addon: %s\n", fullPath);
-
-        FileHandle_t hFile = filesystem->Open(fullPath, "r", "GAME");
-        if (hFile)
-        {
-            int nFileSize = filesystem->Size(hFile);
-            char* pBuffer = new char[nFileSize + 1];
-            int nBytesRead = filesystem->Read(pBuffer, nFileSize, hFile);
-            pBuffer[nBytesRead] = '\0';
-            filesystem->Close(hFile);
-
-            if (luaL_dostring(m_pLuaState, pBuffer) != 0)
-            {
-                Warning("Error in client addon %s: %s\n", pFileName, lua_tostring(m_pLuaState, -1));
-            }
-            delete[] pBuffer;
-        }
-
-        pFileName = filesystem->FindNext(findHandle);
-    }
-
-    filesystem->FindClose(findHandle);
+    Lua_LoadAddons("client");
 }
 #endif
 
-CON_COMMAND(lua_server_addons_list, "Shows all addons in lua/addons/server folder.")
+static void Lua_ListAddons(const char* pszSide)
 {
     FileFindHandle_t findHandle;
-    const char* pFileName = filesystem->FindFirstEx("lua/addons/server/*.lua", "GAME", &findHandle);
+    Msg("Addons with %s/main.lua: ", pszSide);
 
-    Msg("List of addons: ");
-
-    while (pFileName != NULL)
+    for (const char* pName = filesystem->FindFirstEx("lua/addons/*", "GAME", &findHandle);
+         pName; pName = filesystem->FindNext(findHandle))
     {
-        Msg("%s; ", pFileName);
+        if (pName[0] == '.' || !filesystem->FindIsDirectory(findHandle))
+            continue;
 
-        pFileName = filesystem->FindNext(findHandle);
+        char szMain[MAX_PATH];
+        Q_snprintf(szMain, sizeof(szMain), "lua/addons/%s/%s/main.lua", pName, pszSide);
+        if (filesystem->FileExists(szMain, "GAME"))
+            Msg("%s; ", pName);
     }
-
+    filesystem->FindClose(findHandle);
     Msg("\n");
 }
 
-CON_COMMAND(lua_client_addons_list, "Shows all addons in lua/addons/client folder.")
+CON_COMMAND(lua_server_addons_list, "Shows all addons that have lua/addons/<name>/server/main.lua.")
 {
-    FileFindHandle_t findHandle;
-    const char* pFileName = filesystem->FindFirstEx("lua/addons/client/*.lua", "GAME", &findHandle);
+    Lua_ListAddons("server");
+}
 
-    Msg("List of addons: ");
-
-    while (pFileName != NULL)
-    {
-        Msg("%s; ", pFileName);
-
-        pFileName = filesystem->FindNext(findHandle);
-    }
-
-    Msg("\n");
+CON_COMMAND(lua_client_addons_list, "Shows all addons that have lua/addons/<name>/client/main.lua.")
+{
+    Lua_ListAddons("client");
 }
 
 // Инициализация глобального указателя
