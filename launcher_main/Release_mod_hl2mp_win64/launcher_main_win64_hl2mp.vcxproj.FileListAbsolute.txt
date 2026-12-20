@@ -1,1 +1,2 @@
 C:\pukimod reborn\src\launcher_main\Release_mod_hl2mp_win64\mod_hl2mp_win64.exe
+C:\pukimod\src\launcher_main\Release_mod_hl2mp_win64\mod_hl2mp_win64.exe

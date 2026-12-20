@@ -4719,33 +4719,6 @@ void CGameMovement::PlayerMove( void )
 			DevMsg( 1, "Bogus pmove player movetype %i on (%i) 0=cl 1=sv\n", player->GetMoveType(), player->IsServer());
 			break;
 	}
-
-	if (player)
-	{
-		int iHealth = player->GetHealth();
-		float flSpeedModifier = 1.0f;
-
-		int iMaxHealthThreshold = sv_health_speed_threshold.GetInt();
-		float flMinSpeedModifier = sv_health_speed_min.GetFloat();
-
-		if (iHealth <= iMaxHealthThreshold && iHealth > 0)
-		{
-			float flHealthRatio = (float)iHealth / (float)iMaxHealthThreshold;
-			flSpeedModifier = flMinSpeedModifier + ((1.0f - flMinSpeedModifier) * flHealthRatio);
-		}
-		else if (iHealth <= 0)
-		{
-			flSpeedModifier = flMinSpeedModifier;
-		}
-
-		// Режем скорость и финальные вектора движения
-		mv->m_flMaxSpeed *= flSpeedModifier;
-		mv->m_flClientMaxSpeed *= flSpeedModifier;
-
-		// Масштабируем текущую скорость перемещения, чтобы движок физически замедлил игрока
-		mv->m_vecVelocity.x *= flSpeedModifier;
-		mv->m_vecVelocity.y *= flSpeedModifier;
-	}
 }
 
 

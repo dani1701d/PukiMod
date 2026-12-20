@@ -1,1 +1,2 @@
 C:\pukimod reborn\src\materialsystem\stdshaders\Release_dx9_mod_hl2mp\game_shader_generic_example.dll
+C:\pukimod\src\materialsystem\stdshaders\Release_dx9_mod_hl2mp\game_shader_generic_example.dll

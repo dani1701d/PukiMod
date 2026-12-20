@@ -40,7 +40,7 @@ public:
 	{ 	
 		m_pHTML = parent; 
 		SetPaintBackgroundEnabled( false );
-		SetKeyBoardInputEnabled( false );
+		SetKeyBoardInputEnabled( false ); 
 		SetMouseInputEnabled( false );
 	}
 

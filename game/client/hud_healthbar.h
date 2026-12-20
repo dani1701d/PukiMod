@@ -1,3 +1,4 @@
+/*
 #if !defined HUD_HULL_H
 #define HUD_HULL_H 
 
@@ -48,3 +49,4 @@ private:
 };
 
 #endif // HUD_SUITPOWER_H
+*/

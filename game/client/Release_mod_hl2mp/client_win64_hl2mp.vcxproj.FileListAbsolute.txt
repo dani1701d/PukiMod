@@ -1,1 +1,2 @@
 C:\pukimod reborn\src\game\client\Release_mod_hl2mp\client.dll
+C:\pukimod\src\game\client\Release_mod_hl2mp\client.dll

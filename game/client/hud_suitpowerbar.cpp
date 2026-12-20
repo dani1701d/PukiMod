@@ -1,4 +1,5 @@
 #include "cbase.h" 
+/*
 #include "hud.h" 
 #include "hud_macros.h" 
 #include "c_basehlplayer.h" 
@@ -113,3 +114,4 @@ void CHudSuitPowerbar::Paint()
 
 	surface()->DrawPrintText(L"HULL", wcslen(L"HULL"));
 }
+*/

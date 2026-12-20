@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <iostream>
 #include <string>
+#include <new>
 
 #ifndef CLIENT_DLL
 #include "networkstringtable_gamedll.h"
@@ -126,7 +127,7 @@ int Lua_IsKeyDown(lua_State* L)
             lua_pushboolean(L, 1);
             return 1;
         }
-        else 
+        else
         {
             lua_pushboolean(L, 0);
             return 1;
@@ -168,15 +169,12 @@ int Lua_IsKeyPressed(lua_State* L)
 }
 #endif
 
-int LuaWeapon_GetClassname(lua_State* L)
+// Entity object in Lua = userdata that holds an EHANDLE (not a raw pointer).
+// If the entity is removed (or the map changes) Get() returns NULL instead of a dangling pointer.
+static CBaseEntity* Lua_ToEntity(lua_State* L, int idx)
 {
-    CBaseEntity* pEnt = *(CBaseEntity**)luaL_checkudata(L, 1, "Entity");
-    CWeaponLua* pWeapon = dynamic_cast<CWeaponLua*>(pEnt);
-    if (pWeapon) {
-        lua_pushstring(L, pWeapon->GetClassname());
-        return 1;
-    }
-    return 0;
+    EHANDLE* pHandle = (EHANDLE*)luaL_checkudata(L, idx, ENTITY_META);
+    return pHandle->Get();
 }
 
 #ifdef CLIENT_DLL
@@ -185,6 +183,7 @@ int LuaWeapon_GetClassname(lua_State* L)
 #include <vgui_controls/Label.h>
 #include <vgui_controls/ImagePanel.h>
 #include <vgui_controls/TextEntry.h>
+#include <vgui_controls/ProgressBar.h>
 #include <vgui/ILocalize.h>
 
 // Вспомогательная функция проталкивания панели в Lua
@@ -273,7 +272,7 @@ int LuaPanel_AddButton(lua_State* L)
     vgui::Button* pBtn = new vgui::Button(pFrame, "LuaButton", text);
     pBtn->AddActionSignalTarget(pFrame);
     pFrame->AddLuaChild(pBtn, x, y, w, h);
-    
+
     // Если 7-й аргумент — функция, сохраняем ее в реестре Lua
     if (lua_isfunction(L, 7))
     {
@@ -314,6 +313,66 @@ int LuaPanel_AddImage(lua_State* L)
 
     PushPanelObject(L, pImg);
     return 1;
+}
+
+// panel:AddProgressBar(x, y, w, h)
+int LuaPanel_AddProgressBar(lua_State* L)
+{
+    vgui::Panel* pParent = GetPanelFromLua(L, 1);
+    int x = luaL_checkinteger(L, 2);
+    int y = luaL_checkinteger(L, 3);
+    int w = luaL_checkinteger(L, 4);
+    int h = luaL_checkinteger(L, 5);
+    const char* name = luaL_checkstring(L, 6);
+
+    if (!pParent) return 0;
+
+    CLuaFrame* pFrame = dynamic_cast<CLuaFrame*>(pParent);
+    if (!pFrame) return 0;
+
+    vgui::ProgressBar* pProgressBar = new vgui::ProgressBar(pFrame, name);
+    pFrame->AddLuaChild(pProgressBar, x, y, w, h);
+
+    PushPanelObject(L, pProgressBar);
+    return 1;
+}
+
+// panel:SetProgressBar(x, y, w, h, name)
+int LuaPanel_SetProgressBar(lua_State* L)
+{
+    vgui::Panel* pParent = GetPanelFromLua(L, 1);
+    const char* name = luaL_checkstring(L, 2);
+    int value = luaL_checknumber(L, 3);
+
+    if (!pParent) return 0;
+
+    CLuaFrame* pFrame = dynamic_cast<CLuaFrame*>(pParent);
+    if (!pFrame) return 0;
+
+    vgui::ProgressBar* m_ProgressBar;
+
+    for (int i = 0; i < pFrame->GetChildCount(); i++)
+    {
+        vgui::Panel* pChild = pFrame->GetChild(i);
+
+        // Проверяем, совпадает ли имя
+        if (pChild && Q_strcmp(pChild->GetName(), name) == 0)
+        {
+            // Пытаемся привести к типу TextEntry
+            vgui::ProgressBar* pProgressBar = dynamic_cast<vgui::ProgressBar*>(pChild);
+            if (pProgressBar)
+            {
+                m_ProgressBar = pProgressBar;
+            }
+        }
+    }
+
+    if (m_ProgressBar)
+    {
+        m_ProgressBar->SetProgress(value);
+    }
+
+    return 0;
 }
 
 // panel:AddTextEntry(x, y, w, h)
@@ -617,9 +676,9 @@ void Lua_PushEntity(lua_State* L, CBaseEntity* pEntity) {
         lua_pushnil(L);
         return;
     }
-    // Создаем userdata, которая будет хранить указатель на энтити
-    CBaseEntity** udata = (CBaseEntity**)lua_newuserdata(L, sizeof(CBaseEntity*));
-    *udata = pEntity;
+    // userdata хранит EHANDLE, а не сырой указатель: безопасно, если энтити удалили
+    EHANDLE* udata = (EHANDLE*)lua_newuserdata(L, sizeof(EHANDLE));
+    new (udata) EHANDLE(pEntity);
 
     // Привязываем метатаблицу ENTITY_META к этому объекту
     luaL_getmetatable(L, ENTITY_META);
@@ -627,9 +686,9 @@ void Lua_PushEntity(lua_State* L, CBaseEntity* pEntity) {
 }
 
 // 1. Применение линейной силы (Импульса) к центру масс объекта
-int LuaEntity_ApplyForce(lua_State* L) {
+int LuaEntity_ApplyImpulse(lua_State* L) {
     // Достаем энтити из первого аргумента (self)
-    CBaseEntity* pEntity = *(CBaseEntity**)luaL_checkudata(L, 1, ENTITY_META);
+    CBaseEntity* pEntity = Lua_ToEntity(L, 1);
 
     // Получаем вектор силы (X, Y, Z) из аргументов Lua
     float x = luaL_checknumber(L, 2);
@@ -637,38 +696,15 @@ int LuaEntity_ApplyForce(lua_State* L) {
     float z = luaL_checknumber(L, 4);
 
     if (pEntity) {
-        // Достаем физический объект энтити
-        IPhysicsObject* pPhys = pEntity->VPhysicsGetObject();
-        if (pPhys) {
-            Vector vecForce(x, y, z);
-            // Применяем импульс силы к объекту
-            pPhys->ApplyForceCenter(vecForce);
-        }
+        Vector vecForce(x, y, z);
+        pEntity->ApplyAbsVelocityImpulse(vecForce);
     }
     return 0;
 }
 
-// 2. Применение вращательного импульса (Torque / Крутящий момент)
-int LuaEntity_ApplyTorque(lua_State* L) {
-    CBaseEntity* pEntity = *(CBaseEntity**)luaL_checkudata(L, 1, ENTITY_META);
-    float x = luaL_checknumber(L, 2);
-    float y = luaL_checknumber(L, 3);
-    float z = luaL_checknumber(L, 4);
-
-    if (pEntity) {
-        IPhysicsObject* pPhys = pEntity->VPhysicsGetObject();
-        if (pPhys) {
-            AngularImpulse angTorque(x, y, z);
-            // Применяем вращающий импульс
-            pPhys->ApplyTorqueCenter(angTorque);
-        }
-    }
-    return 0;
-}
-
-// 3. Получение текущей позиции энтити в мире
+// 2. Получение текущей позиции энтити в мире
 int LuaEntity_GetPos(lua_State* L) {
-    CBaseEntity* pEntity = *(CBaseEntity**)luaL_checkudata(L, 1, ENTITY_META);
+    CBaseEntity* pEntity = Lua_ToEntity(L, 1);
     if (pEntity) {
         Vector pos = pEntity->GetAbsOrigin();
         lua_pushnumber(L, pos.x);
@@ -905,13 +941,18 @@ void PushTraceToLua(lua_State* L, const trace_t& tr)
 }
 
 // Функция 1: Создание физического объекта (prop_physics)
-// Использование в Lua: SpawnPhysicsProp(x, y, z, "models/props_borealis/bluebarrel001.mdl")
+// SpawnPhysicsProp(x, y, z, "models/props_borealis/bluebarrel001.mdl" [, "name"])
+// Возвращает объект Entity (или nil). Объект можно сохранить в переменную:
+//     local box = SpawnPhysicsProp(0, 0, 64, "models/my/box.mdl", "my_box")
+//     box:ApplyForce(0, 0, 500)
+// либо найти позже по имени:  local box = FindEntity("my_box")
 int Lua_SpawnPhysicsProp(lua_State* L)
 {
     float x = (float)luaL_checknumber(L, 1);
     float y = (float)luaL_checknumber(L, 2);
     float z = (float)luaL_checknumber(L, 3);
     const char* modelPath = luaL_checkstring(L, 4);
+    const char* pszName = luaL_optstring(L, 5, NULL);   // необязательное имя (targetname)
 
     // Обязательно прекешим модель в движке, иначе будет вылет или невидимость
     CBaseEntity::PrecacheModel(modelPath);
@@ -923,6 +964,10 @@ int Lua_SpawnPhysicsProp(lua_State* L)
 
         // Устанавливаем путь к модели через ключевое поле (KeyValue) движка
         pProp->KeyValue("model", modelPath);
+
+        // Имя ставим до Spawn(), чтобы по нему сразу работал FindEntity и логика карты
+        if (pszName && pszName[0])
+            pProp->KeyValue("targetname", pszName);
 
         // Настраиваем тип физического взаимодействия по умолчанию
         pProp->KeyValue("physicsmode", "0");
@@ -936,6 +981,197 @@ int Lua_SpawnPhysicsProp(lua_State* L)
     }
 
     lua_pushnil(L);
+    return 1;
+}
+
+// FindEntity("name") -> Entity или nil. Поддерживает маску: FindEntity("box_*")
+int Lua_FindEntity(lua_State* L)
+{
+    const char* pszName = luaL_checkstring(L, 1);
+    Lua_PushEntity(L, gEntList.FindEntityByName(NULL, pszName));
+    return 1;
+}
+
+// FindEntities("name") -> таблица всех энтити с таким именем (пустая, если нет)
+int Lua_FindEntities(lua_State* L)
+{
+    const char* pszName = luaL_checkstring(L, 1);
+
+    lua_newtable(L);
+    int n = 0;
+    CBaseEntity* pEnt = NULL;
+    while ((pEnt = gEntList.FindEntityByName(pEnt, pszName)) != NULL)
+    {
+        Lua_PushEntity(L, pEnt);
+        lua_rawseti(L, -2, ++n);
+    }
+    return 1;
+}
+
+// ---- Методы объекта Entity (серверные) ----
+
+// ent:IsValid() -> false, если энтити уже удалена
+int LuaEntity_IsValid(lua_State* L)
+{
+    lua_pushboolean(L, Lua_ToEntity(L, 1) != NULL);
+    return 1;
+}
+
+int LuaEntity_EntIndex(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    lua_pushinteger(L, pEnt ? pEnt->entindex() : -1);
+    return 1;
+}
+
+int LuaEntity_GetName(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    lua_pushstring(L, pEnt ? STRING(pEnt->GetEntityName()) : "");
+    return 1;
+}
+
+int LuaEntity_SetName(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    const char* pszName = luaL_checkstring(L, 2);
+    if (pEnt)
+        pEnt->SetName(AllocPooledString(pszName));
+    return 0;
+}
+
+int LuaEntity_GetModel(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    lua_pushstring(L, pEnt ? STRING(pEnt->GetModelName()) : "");
+    return 1;
+}
+
+int LuaEntity_SetModel(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    const char* modelPath = luaL_checkstring(L, 2); // путь к модели
+
+    if (pEnt)
+    {
+        CBaseEntity::PrecacheModel(modelPath); 
+        pEnt->SetModel(modelPath);
+    }
+    return 0;
+}
+
+// ent:SetPos(x, y, z)
+int LuaEntity_SetPos(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    Vector pos((float)luaL_checknumber(L, 2), (float)luaL_checknumber(L, 3), (float)luaL_checknumber(L, 4));
+    if (pEnt)
+        pEnt->Teleport(&pos, NULL, NULL);
+    return 0;
+}
+
+// pitch, yaw, roll = ent:GetAngles()
+int LuaEntity_GetAngles(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    if (!pEnt) return 0;
+    QAngle ang = pEnt->GetAbsAngles();
+    lua_pushnumber(L, ang.x);
+    lua_pushnumber(L, ang.y);
+    lua_pushnumber(L, ang.z);
+    return 3;
+}
+
+// ent:SetAngles(pitch, yaw, roll)
+int LuaEntity_SetAngles(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    QAngle ang((float)luaL_checknumber(L, 2), (float)luaL_checknumber(L, 3), (float)luaL_checknumber(L, 4));
+    if (pEnt)
+        pEnt->Teleport(NULL, &ang, NULL);
+    return 0;
+}
+
+// x, y, z = ent:GetVelocity()
+int LuaEntity_GetVelocity(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    if (!pEnt) return 0;
+
+    Vector vel = pEnt->GetAbsVelocity();
+    IPhysicsObject* pPhys = pEnt->VPhysicsGetObject();
+    if (pPhys)
+        pPhys->GetVelocity(&vel, NULL);
+
+    lua_pushnumber(L, vel.x);
+    lua_pushnumber(L, vel.y);
+    lua_pushnumber(L, vel.z);
+    return 3;
+}
+
+// ent:SetVelocity(x, y, z)
+int LuaEntity_SetVelocity(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    Vector vel((float)luaL_checknumber(L, 2), (float)luaL_checknumber(L, 3), (float)luaL_checknumber(L, 4));
+    if (!pEnt) return 0;
+
+    IPhysicsObject* pPhys = pEnt->VPhysicsGetObject();
+    if (pPhys)
+    {
+        pPhys->Wake();
+        pPhys->SetVelocity(&vel, NULL);
+    }
+    else
+    {
+        pEnt->SetAbsVelocity(vel);
+    }
+    return 0;
+}
+
+// ent:EnableMotion(false) -> заморозить, true -> разморозить
+int LuaEntity_EnableMotion(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    bool bEnable = lua_toboolean(L, 2) != 0;
+    if (!pEnt) return 0;
+
+    IPhysicsObject* pPhys = pEnt->VPhysicsGetObject();
+    if (pPhys)
+    {
+        pPhys->EnableMotion(bEnable);
+        if (bEnable)
+            pPhys->Wake();
+    }
+    return 0;
+}
+
+// ent:Remove()
+int LuaEntity_Remove(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    if (pEnt && !pEnt->IsPlayer())      // игроков удалять нельзя
+        UTIL_Remove(pEnt);
+    return 0;
+}
+
+// ent1 == ent2
+int LuaEntity_Eq(lua_State* L)
+{
+    EHANDLE* a = (EHANDLE*)luaL_checkudata(L, 1, ENTITY_META);
+    EHANDLE* b = (EHANDLE*)luaL_checkudata(L, 2, ENTITY_META);
+    lua_pushboolean(L, a->ToInt() == b->ToInt());
+    return 1;
+}
+
+// tostring(ent) -> "Entity [12][prop_physics]"
+int LuaEntity_ToString(lua_State* L)
+{
+    CBaseEntity* pEnt = Lua_ToEntity(L, 1);
+    if (pEnt)
+        lua_pushfstring(L, "Entity [%d][%s]", pEnt->entindex(), pEnt->GetClassname());
+    else
+        lua_pushstring(L, "Entity [NULL]");
     return 1;
 }
 
@@ -1297,7 +1533,7 @@ int LuaPlayer_SetModel(lua_State* L)
     {
         CBaseEntity::PrecacheModel(modelPath);
         pPlayer->SetModel(modelPath);
-        
+
     }
     return 0;
 }
@@ -1704,7 +1940,7 @@ void Lua_LoadAddons(const char* pszSide)
     CUtlVector<CUtlString> addons;
     FileFindHandle_t findHandle;
     for (const char* pName = filesystem->FindFirstEx("lua/addons/*", "GAME", &findHandle);
-         pName; pName = filesystem->FindNext(findHandle))
+        pName; pName = filesystem->FindNext(findHandle))
     {
         if (pName[0] == '.' || !filesystem->FindIsDirectory(findHandle))
             continue;
@@ -1719,7 +1955,7 @@ void Lua_LoadAddons(const char* pszSide)
     {
         char szMainPath[MAX_PATH];
         Q_snprintf(szMainPath, sizeof(szMainPath),
-                   "lua/addons/%s/%s/main.lua", addons[i].Get(), pszSide);
+            "lua/addons/%s/%s/main.lua", addons[i].Get(), pszSide);
 
         if (!filesystem->FileExists(szMainPath, "GAME"))
             continue;
@@ -1808,7 +2044,7 @@ CON_COMMAND(lua_sync, "Internal: send client Lua addons to the requesting player
     {
         FileFindHandle_t hAddon;
         for (const char* a = filesystem->FindFirstEx("lua/addons/*", "GAME", &hAddon);
-             a; a = filesystem->FindNext(hAddon))
+            a; a = filesystem->FindNext(hAddon))
         {
             if (a[0] == '.' || !filesystem->FindIsDirectory(hAddon))
                 continue;
@@ -1847,7 +2083,7 @@ static void LuaSync_Pump()
                 if (sync->fileIdx >= sync->files.Count())
                 {
                     UserMessageBegin(filter, "LuaFile");
-                        WRITE_BYTE(3);               // everything sent
+                    WRITE_BYTE(3);               // everything sent
                     MessageEnd();
                     bDone = true;
                     break;
@@ -1861,13 +2097,13 @@ static void LuaSync_Pump()
                     n--;                              // do not count a skipped file
                     continue;
                 }
-                sync->offset   = 0;
+                sync->offset = 0;
                 sync->haveFile = true;
 
                 UserMessageBegin(filter, "LuaFile");
-                    WRITE_BYTE(1);                   // file header
-                    WRITE_STRING(path);
-                    WRITE_LONG(sync->data.TellPut());
+                WRITE_BYTE(1);                   // file header
+                WRITE_STRING(path);
+                WRITE_LONG(sync->data.TellPut());
                 MessageEnd();
                 continue;
             }
@@ -1885,10 +2121,10 @@ static void LuaSync_Pump()
             const unsigned char* pBytes = (const unsigned char*)sync->data.Base() + sync->offset;
 
             UserMessageBegin(filter, "LuaFile");
-                WRITE_BYTE(2);                       // data chunk
-                WRITE_BYTE(len);
-                for (int b = 0; b < len; b++)
-                    WRITE_BYTE(pBytes[b]);
+            WRITE_BYTE(2);                       // data chunk
+            WRITE_BYTE(len);
+            for (int b = 0; b < len; b++)
+                WRITE_BYTE(pBytes[b]);
             MessageEnd();
             sync->offset += len;
         }
@@ -1911,7 +2147,7 @@ struct LuaRecvFile_t
     LuaRecvFile_t() : total(0) {}
 };
 static CUtlVector<LuaRecvFile_t*> s_RecvFiles;
-static LuaRecvFile_t*             s_pCurFile = NULL;
+static LuaRecvFile_t* s_pCurFile = NULL;
 
 static void LuaSync_ClearReceived()
 {
@@ -1972,7 +2208,7 @@ static void __MsgFunc_LuaFile(bf_read& msg)
             return;
 
         s_pCurFile = new LuaRecvFile_t;
-        s_pCurFile->path  = path;
+        s_pCurFile->path = path;
         s_pCurFile->total = total;
 
         if (total <= 0)
@@ -2007,6 +2243,156 @@ static void __MsgFunc_LuaFile(bf_read& msg)
 #endif
 // ===================== /LuaSync ========================
 
+// ===================== Addon assets =====================
+// lua/addons/<addon>/models|materials|sound/...  are mounted into the "GAME"
+// search path, so inside the game they look like normal files:
+//   lua/addons/myaddon/models/my/box.mdl        -> "models/my/box.mdl"
+//   lua/addons/myaddon/materials/vgui/my/a.vmt  -> "vgui/my/a"
+// The server also adds these files to the "downloadables" table, so remote
+// clients that do not have the addon download them on connect.
+static CUtlVector<CUtlString> s_MountedAddonPaths;
+
+static void Lua_UnmountAddonAssets()
+{
+    FOR_EACH_VEC(s_MountedAddonPaths, i)
+        filesystem->RemoveSearchPath(s_MountedAddonPaths[i].Get(), "GAME");
+    s_MountedAddonPaths.Purge();
+}
+
+static void Lua_MountAddonAssets()
+{
+    Lua_UnmountAddonAssets();
+
+    char szGameDir[MAX_PATH];
+#ifdef CLIENT_DLL
+    Q_strncpy(szGameDir, engine->GetGameDirectory(), sizeof(szGameDir));
+#else
+    engine->GetGameDir(szGameDir, sizeof(szGameDir));
+#endif
+    Q_StripTrailingSlash(szGameDir);
+
+    FileFindHandle_t h;
+    for (const char* pName = filesystem->FindFirstEx("lua/addons/*", "GAME", &h);
+        pName; pName = filesystem->FindNext(h))
+    {
+        if (pName[0] == '.' || !filesystem->FindIsDirectory(h))
+            continue;
+
+        // AddSearchPath needs an absolute path
+        char szFull[MAX_PATH];
+        Q_snprintf(szFull, sizeof(szFull), "%s/lua/addons/%s", szGameDir, pName);
+        Q_FixSlashes(szFull);
+
+        // PATH_ADD_TO_TAIL: base-game files win. Use PATH_ADD_TO_HEAD to let addons override them.
+        filesystem->AddSearchPath(szFull, "GAME", PATH_ADD_TO_TAIL);
+        s_MountedAddonPaths.AddToTail(szFull);
+        Msg("[Lua] mounted assets of addon '%s'\n", pName);
+    }
+    filesystem->FindClose(h);
+}
+
+// Lua: FileExists("models/my/box.mdl") -> true/false  (handy to debug missing assets)
+int Lua_FileExists(lua_State* L)
+{
+    lua_pushboolean(L, filesystem->FileExists(luaL_checkstring(L, 1), "GAME"));
+    return 1;
+}
+
+#ifndef CLIENT_DLL
+
+static ConVar lua_assets_precache("lua_assets_precache", "1", FCVAR_GAMEDLL,
+    "Precache every .mdl from lua/addons/*/models on level init");
+
+static bool Lua_IsAssetExt(const char* ext)
+{
+    static const char* s_Exts[] = { "mdl", "vvd", "vtx", "phy", "ani", "vmt", "vtf", "wav", "mp3" };
+    if (!ext) return false;
+    for (int i = 0; i < ARRAYSIZE(s_Exts); i++)
+        if (!Q_stricmp(ext, s_Exts[i])) return true;
+    return false;
+}
+
+// diskDir: "lua/addons/<addon>/models/..."   relDir: "models/..." (path as the game sees it)
+static void Lua_CollectAssets_R(const char* diskDir, const char* relDir, CUtlVector<CUtlString>& out)
+{
+    char mask[MAX_PATH];
+    Q_snprintf(mask, sizeof(mask), "%s/*", diskDir);
+
+    FileFindHandle_t h;
+    for (const char* f = filesystem->FindFirstEx(mask, "GAME", &h); f; f = filesystem->FindNext(h))
+    {
+        if (f[0] == '.') continue;
+
+        char disk[MAX_PATH], rel[MAX_PATH];
+        Q_snprintf(disk, sizeof(disk), "%s/%s", diskDir, f);
+        Q_snprintf(rel, sizeof(rel), "%s/%s", relDir, f);
+
+        if (filesystem->FindIsDirectory(h))
+            Lua_CollectAssets_R(disk, rel, out);
+        else if (Lua_IsAssetExt(V_GetFileExtension(f)))
+            out.AddToTail(rel);
+    }
+    filesystem->FindClose(h);
+}
+
+// Call from LevelInitPreEntity: precache must be allowed and no client may be connected yet
+static void Lua_RegisterAddonAssets()
+{
+    INetworkStringTable* pTable = networkstringtable->FindTable("downloadables");
+    if (!pTable)
+    {
+        Warning("[Lua] 'downloadables' table not found, addon assets will not be sent to clients\n");
+        return;
+    }
+
+    CUtlVector<CUtlString> addons;
+    FileFindHandle_t h;
+    for (const char* a = filesystem->FindFirstEx("lua/addons/*", "GAME", &h); a; a = filesystem->FindNext(h))
+    {
+        if (a[0] != '.' && filesystem->FindIsDirectory(h))
+            addons.AddToTail(a);
+    }
+    filesystem->FindClose(h);
+
+    static const char* s_AssetDirs[] = { "models", "materials", "sound" };
+    int nFiles = 0, nModels = 0;
+
+    bool bLocked = engine->LockNetworkStringTables(false);
+    FOR_EACH_VEC(addons, ai)
+    {
+        for (int d = 0; d < ARRAYSIZE(s_AssetDirs); d++)
+        {
+            char szDisk[MAX_PATH];
+            Q_snprintf(szDisk, sizeof(szDisk), "lua/addons/%s/%s", addons[ai].Get(), s_AssetDirs[d]);
+
+            CUtlVector<CUtlString> files;
+            Lua_CollectAssets_R(szDisk, s_AssetDirs[d], files);
+
+            FOR_EACH_VEC(files, fi)
+            {
+                const char* pszPath = files[fi].Get();
+
+                if (pTable->FindStringIndex(pszPath) == INVALID_STRING_INDEX)
+                {
+                    pTable->AddString(true, pszPath);
+                    nFiles++;
+                }
+
+                if (lua_assets_precache.GetBool() && !Q_stricmp(V_GetFileExtension(pszPath), "mdl"))
+                {
+                    CBaseEntity::PrecacheModel(pszPath);
+                    nModels++;
+                }
+            }
+        }
+    }
+    engine->LockNetworkStringTables(bLocked);
+
+    Msg("[Lua] addon assets: %d file(s) offered for download, %d model(s) precached\n", nFiles, nModels);
+}
+#endif
+// =================== /Addon assets ======================
+
 class CLuaAddonSystem : public CAutoGameSystemPerFrame
 {
 public:
@@ -2014,6 +2400,7 @@ public:
 
     virtual bool Init() override
     {
+        Lua_MountAddonAssets();   // before Lua starts, so scripts can already use the assets
         LuaManager()->Init();
         return true;   // false here would abort loading client.dll / server.dll
     }
@@ -2021,6 +2408,7 @@ public:
     virtual void Shutdown() override
     {
         LuaManager()->Shutdown();
+        Lua_UnmountAddonAssets();
     }
 
 #ifdef CLIENT_DLL
@@ -2067,6 +2455,11 @@ private:
     float m_flSyncAt = 0.0f;
 
 #else
+    virtual void LevelInitPreEntity() override
+    {
+        Lua_RegisterAddonAssets();
+    }
+
     virtual void LevelInitPostEntity() override
     {
         Msg("[Lua] LevelInitPostEntity (server)\n");
@@ -2163,7 +2556,7 @@ void CLuaManager::RegGlobals() {
     lua_pushnumber(m_pLuaState, (1 << 3)); lua_setglobal(m_pLuaState, "IN_FORWARD");
     lua_pushnumber(m_pLuaState, (1 << 4)); lua_setglobal(m_pLuaState, "IN_BACK");
     lua_pushnumber(m_pLuaState, (1 << 5)); lua_setglobal(m_pLuaState, "IN_USE");
-    lua_pushnumber(m_pLuaState, (1 << 6)); lua_setglobal(m_pLuaState, "IN_CANCEL"); 
+    lua_pushnumber(m_pLuaState, (1 << 6)); lua_setglobal(m_pLuaState, "IN_CANCEL");
     lua_pushnumber(m_pLuaState, (1 << 7)); lua_setglobal(m_pLuaState, "IN_LEFT");
     lua_pushnumber(m_pLuaState, (1 << 8)); lua_setglobal(m_pLuaState, "IN_RIGHT");
     lua_pushnumber(m_pLuaState, (1 << 9)); lua_setglobal(m_pLuaState, "IN_MOVELEFT");
@@ -2188,13 +2581,14 @@ void CLuaManager::RegGlobals() {
 
 // 3.4 RegFunctions
 void CLuaManager::RegFunctions() {
-    lua_register(m_pLuaState, "Msg",             Lua_Msg);
-    lua_register(m_pLuaState, "Warning",         Lua_Warning);
-    lua_register(m_pLuaState, "Error",           Lua_Error);
+    lua_register(m_pLuaState, "Msg", Lua_Msg);
+    lua_register(m_pLuaState, "Warning", Lua_Warning);
+    lua_register(m_pLuaState, "Error", Lua_Error);
     lua_register(m_pLuaState, "RegisterCommand", Lua_RegisterConCommand);
-    lua_register(m_pLuaState, "InitSerialPort",  Lua_InitSerialPort);
-    lua_register(m_pLuaState, "SendToArduino",   Lua_SendToArduino);
+    lua_register(m_pLuaState, "InitSerialPort", Lua_InitSerialPort);
+    lua_register(m_pLuaState, "SendToArduino", Lua_SendToArduino);
     lua_register(m_pLuaState, "CloseSerialPort", Lua_CloseSerialPort);
+    lua_register(m_pLuaState, "FileExists", Lua_FileExists);
 
 #ifdef CLIENT_DLL
     lua_register(m_pLuaState, "RunConsoleCommand", Lua_RunConsoleCommand);
@@ -2240,20 +2634,22 @@ void CLuaManager::RegFunctions() {
 #endif
 
 #ifndef CLIENT_DLL
-    lua_register(m_pLuaState, "ServerCommand",          Lua_ServerCommand);
-    lua_register(m_pLuaState, "KillAllPlayers",         Lua_KillAllPlayers);
-    lua_register(m_pLuaState, "ShowTitle",              Lua_ShowTitle);
-    lua_register(m_pLuaState, "GetMapName",             Lua_GetMapName);
-    lua_register(m_pLuaState, "GetLocalPlayer",         Lua_GetLocalPlayer);
-    lua_register(m_pLuaState, "GetPlayers",             Lua_GetPlayers);
-    lua_register(m_pLuaState, "GetCommandPlayer",       Lua_GetCommandPlayer);
-    lua_register(m_pLuaState, "CreateNextBot",          Lua_CreateNextBot);
-    lua_register(m_pLuaState, "SetBotSprite",           Lua_SetBotSprite);
-    lua_register(m_pLuaState, "EmitEntitySound",        Lua_EmitEntitySound);
-    lua_register(m_pLuaState, "SpawnPhysicsProp",       Lua_SpawnPhysicsProp);
-    lua_register(m_pLuaState, "SpawnDynamicProp",       Lua_SpawnDynamicProp);
+    lua_register(m_pLuaState, "ServerCommand", Lua_ServerCommand);
+    lua_register(m_pLuaState, "KillAllPlayers", Lua_KillAllPlayers);
+    lua_register(m_pLuaState, "ShowTitle", Lua_ShowTitle);
+    lua_register(m_pLuaState, "GetMapName", Lua_GetMapName);
+    lua_register(m_pLuaState, "GetLocalPlayer", Lua_GetLocalPlayer);
+    lua_register(m_pLuaState, "GetPlayers", Lua_GetPlayers);
+    lua_register(m_pLuaState, "GetCommandPlayer", Lua_GetCommandPlayer);
+    lua_register(m_pLuaState, "CreateNextBot", Lua_CreateNextBot);
+    lua_register(m_pLuaState, "SetBotSprite", Lua_SetBotSprite);
+    lua_register(m_pLuaState, "EmitEntitySound", Lua_EmitEntitySound);
+    lua_register(m_pLuaState, "SpawnPhysicsProp", Lua_SpawnPhysicsProp);
+    lua_register(m_pLuaState, "SpawnDynamicProp", Lua_SpawnDynamicProp);
+    lua_register(m_pLuaState, "FindEntity", Lua_FindEntity);
+    lua_register(m_pLuaState, "FindEntities", Lua_FindEntities);
     lua_register(m_pLuaState, "PlaySoundAtCoordinates", Lua_PlaySoundAtCoordinates);
-    
+
     // ---- СОЗДАНИЕ КЛАССА PLAYER В LUA ----
 
     // 1. Создаем новую метаблицу в реестре Lua
@@ -2303,10 +2699,23 @@ void CLuaManager::RegFunctions() {
     lua_setfield(m_pLuaState, -2, "__index");
 
     // 3. Заполняем таблицу физическими методами
-    lua_pushcfunction(m_pLuaState, LuaEntity_ApplyForce);   lua_setfield(m_pLuaState, -2, "ApplyForce");
-    lua_pushcfunction(m_pLuaState, LuaEntity_ApplyTorque);  lua_setfield(m_pLuaState, -2, "ApplyTorque");
+    lua_pushcfunction(m_pLuaState, LuaEntity_ApplyImpulse); lua_setfield(m_pLuaState, -2, "ApplyImpulse");
     lua_pushcfunction(m_pLuaState, LuaEntity_GetPos);       lua_setfield(m_pLuaState, -2, "GetPos");
-    lua_pushcfunction(m_pLuaState, LuaWeapon_GetClassname); lua_setfield(m_pLuaState, -2, "GetClassname");
+    lua_pushcfunction(m_pLuaState, LuaEntity_SetPos);       lua_setfield(m_pLuaState, -2, "SetPos");
+    lua_pushcfunction(m_pLuaState, LuaEntity_IsValid);      lua_setfield(m_pLuaState, -2, "IsValid");
+    lua_pushcfunction(m_pLuaState, LuaEntity_EntIndex);     lua_setfield(m_pLuaState, -2, "EntIndex");
+    lua_pushcfunction(m_pLuaState, LuaEntity_GetName);      lua_setfield(m_pLuaState, -2, "GetName");
+    lua_pushcfunction(m_pLuaState, LuaEntity_SetName);      lua_setfield(m_pLuaState, -2, "SetName");
+    lua_pushcfunction(m_pLuaState, LuaEntity_GetModel);     lua_setfield(m_pLuaState, -2, "GetModel");
+    lua_pushcfunction(m_pLuaState, LuaEntity_SetModel);     lua_setfield(m_pLuaState, -2, "SetModel");
+    lua_pushcfunction(m_pLuaState, LuaEntity_GetAngles);    lua_setfield(m_pLuaState, -2, "GetAngles");
+    lua_pushcfunction(m_pLuaState, LuaEntity_SetAngles);    lua_setfield(m_pLuaState, -2, "SetAngles");
+    lua_pushcfunction(m_pLuaState, LuaEntity_GetVelocity);  lua_setfield(m_pLuaState, -2, "GetVelocity");
+    lua_pushcfunction(m_pLuaState, LuaEntity_SetVelocity);  lua_setfield(m_pLuaState, -2, "SetVelocity");
+    lua_pushcfunction(m_pLuaState, LuaEntity_EnableMotion); lua_setfield(m_pLuaState, -2, "EnableMotion");
+    lua_pushcfunction(m_pLuaState, LuaEntity_Remove);       lua_setfield(m_pLuaState, -2, "Remove");
+    lua_pushcfunction(m_pLuaState, LuaEntity_Eq);           lua_setfield(m_pLuaState, -2, "__eq");
+    lua_pushcfunction(m_pLuaState, LuaEntity_ToString);     lua_setfield(m_pLuaState, -2, "__tostring");
 
     // Очищаем стек после регистрации метатаблицы
     lua_pop(m_pLuaState, 1);
@@ -2421,7 +2830,7 @@ static void Lua_ListAddons(const char* pszSide)
     Msg("Addons with %s/main.lua: ", pszSide);
 
     for (const char* pName = filesystem->FindFirstEx("lua/addons/*", "GAME", &findHandle);
-         pName; pName = filesystem->FindNext(findHandle))
+        pName; pName = filesystem->FindNext(findHandle))
     {
         if (pName[0] == '.' || !filesystem->FindIsDirectory(findHandle))
             continue;
